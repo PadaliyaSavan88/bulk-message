@@ -24,6 +24,8 @@ To try it without WhatsApp: `npm run demo`
 - After quitting mid-send, open the send and press Resume. Nobody already messaged is messaged again.
 - Everything, including the WhatsApp login, is in `data/`. Don't share that folder. Deleting it erases all lists and history.
 
+- If WhatsApp won't open, go to the connection page and use Try again, then Reset connection. A reset needs a new QR scan but keeps your lists and history.
+
 ## For developers
 
 `npm test`, `npm run typecheck`. Terms are defined in `CONTEXT.md`. Settings: `PORT`, `DATA_DIR`, `CHROME_PATH`, `SHOW_BROWSER=1`.

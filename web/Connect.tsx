@@ -4,7 +4,7 @@ import { api, useAction } from './lib.ts';
 import { Confirm, Note } from './ui.tsx';
 
 export function Connect({ connection: c, sending }: { connection: Connection | null; sending?: boolean }) {
-  const [asking, setAsking] = useState(false);
+  const [asking, setAsking] = useState<'disconnect' | 'reset' | null>(null);
   const act = useAction();
   if (!c) return <p className="muted">Loading</p>;
   return (
@@ -25,13 +25,16 @@ export function Connect({ connection: c, sending }: { connection: Connection | n
         </section>
       )}
       {(c.state === 'starting' || c.state === 'linking') && (
-        <section className="card"><h2>{c.state === 'linking' ? 'Linking your account' : 'Opening WhatsApp'}</h2><p className="muted">This can take up to a minute. Keep this page open.</p></section>
+        <section className="card"><h2>{c.state === 'linking' ? 'Linking your account' : 'Opening WhatsApp'}</h2><p className="muted">This can take a minute or two. Keep this page open.</p>
+          <p className="muted">Stuck here? <button className="link" onClick={() => setAsking('reset')}>Reset connection</button></p></section>
       )}
       {c.state === 'error' && (
         <section className="card stack">
           <h2>WhatsApp didn't open</h2>
           <Note tone="bad">{c.error}</Note>
-          <div><button className="primary" disabled={act.busy} onClick={() => act.run(() => api('POST', '/connection/retry'))}>Try again</button></div>
+          <p className="muted">Try again first. If it keeps failing, reset the connection and scan a new QR code.</p>
+          <div className="row"><button className="primary" disabled={act.busy} onClick={() => act.run(() => api('POST', '/connection/retry'))}>Try again</button>
+            <button onClick={() => setAsking('reset')}>Reset connection</button></div>
         </section>
       )}
       {(c.state === 'ready' || c.state === 'offline') && c.account && (
@@ -39,14 +42,14 @@ export function Connect({ connection: c, sending }: { connection: Connection | n
           <div><h2>{c.account.name}</h2><p className="num">{c.account.number}</p></div>
           {c.state === 'offline' ? <Note tone="warn">WhatsApp can't be reached. Check this Mac's internet. It reconnects by itself.</Note>
             : <p>Messages are sent from this account.</p>}
-          <div><button disabled={sending} onClick={() => setAsking(true)}>Disconnect</button></div>
+          <div><button disabled={sending} onClick={() => setAsking('disconnect')}>Disconnect</button></div>
           {sending && <p className="muted">Pause or stop the send before disconnecting.</p>}
         </section>
       )}
       <Note>This uses WhatsApp Web unofficially. WhatsApp can restrict or ban numbers that send many similar messages, so only message people who know you.</Note>
       {asking && (
-        <Confirm title="Disconnect WhatsApp?" action="Disconnect" danger busy={act.busy} error={act.error} onClose={() => setAsking(false)}
-          onConfirm={async () => { if (await act.run(() => api('POST', '/connection/disconnect'))) setAsking(false); }}>
+        <Confirm title={asking === 'reset' ? 'Reset the connection?' : 'Disconnect WhatsApp?'} action={asking === 'reset' ? 'Reset' : 'Disconnect'} danger busy={act.busy} error={act.error} onClose={() => setAsking(null)}
+          onConfirm={async () => { if (await act.run(() => api('POST', '/connection/reset'))) setAsking(null); }}>
           <p>You'll need to scan the QR code again to send messages. Your lists and history stay.</p>
         </Confirm>
       )}

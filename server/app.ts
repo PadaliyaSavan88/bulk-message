@@ -76,9 +76,9 @@ export function createApp(deps: { store: Store; wa: WhatsApp; dataDir: string; d
   // ── Connection ────────────────────────────────────────────────────────────
   app.get('/api/connection', (_req, res) => void res.json(wa.connection));
   app.post('/api/connection/retry', (_req, res) => { void wa.start(); res.json({}); });
-  app.post('/api/connection/disconnect', async (_req, res) => {
+  app.post('/api/connection/reset', async (_req, res) => {
     if (store.activeSend()?.status === 'running') throw new UserError('Pause or stop the send first.', 409);
-    void wa.disconnect();
+    void wa.reset();
     res.json({});
   });
 

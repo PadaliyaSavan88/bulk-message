@@ -1,4 +1,9 @@
+import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { existsSync, rmSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import path from 'node:path';
+import { promisify } from 'node:util';
 import QRCode from 'qrcode';
 import wweb from 'whatsapp-web.js';
 import type { Connection } from '../shared/types.ts';
@@ -12,7 +17,8 @@ export type Outcome = { status: 'sent' | 'failed' | 'unclear'; messageId: string
 export interface WhatsApp extends EventEmitter {
   readonly connection: Connection;
   start(): Promise<void>;
-  disconnect(): Promise<void>;
+  /** Logs out if possible, forgets the saved login and shows a new QR code. Works from any state. */
+  reset(): Promise<void>;
   close(): Promise<void>;
   online(): Promise<boolean>;
   /** The WhatsApp ID for a +E.164 number, or null if it has no account. */
@@ -23,8 +29,35 @@ export interface WhatsApp extends EventEmitter {
 
 export const ACK_TIMEOUT_MS = 60_000;
 const HEARTBEAT_MS = 5_000;
+/** WhatsApp Web sometimes doesn't load in time, mostly after several quick starts. Waits before each automatic retry. */
+const RETRY_WAITS_MS = [5_000, 20_000];
+const OPEN_LIMIT_MS = 75_000;
+const isTimeout = (error: string) => /timeout|exceeded|timed out/i.test(error);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e)).split('\n')[0];
+
+/**
+ * Closes any Chrome still using this profile, left behind when the app was killed or crashed.
+ * Matches on our own profile folder, so the user's normal Chrome is never touched.
+ */
+async function closeLeftoverChrome(profile: string) {
+  const find = async () => {
+    const { stdout } = await promisify(execFile)('ps', ['-axww', '-o', 'pid=,command='], { maxBuffer: 32 * 1024 * 1024 });
+    return stdout.split('\n').filter((line) => `${line} `.includes(`--user-data-dir=${profile} `)).map((line) => parseInt(line, 10));
+  };
+  const signal = (pids: number[], name: NodeJS.Signals) => pids.forEach((pid) => { try { process.kill(pid, name); } catch { /* already gone */ } });
+  try {
+    let pids = await find();
+    if (pids.length === 0) return;
+    console.log('Closing a WhatsApp browser left over from last time.');
+    signal(pids, 'SIGTERM'); // Lets Chrome save the login.
+    for (let i = 0; i < 20 && pids.length; i++) { await sleep(250); pids = await find(); }
+    signal(pids, 'SIGKILL');
+    if (pids.length) await sleep(500);
+  } catch (e) {
+    console.warn('Could not look for a leftover browser:', messageOf(e));
+  }
+}
 
 export class WhatsAppWeb extends EventEmitter implements WhatsApp {
   connection: Connection = { state: 'starting', qr: null, account: null, error: null, demo: false };
@@ -32,18 +65,50 @@ export class WhatsAppWeb extends EventEmitter implements WhatsApp {
   private heartbeat: NodeJS.Timeout | null = null;
   private acks = new Map<string, number>();
   private closing = false;
+  private attempt = 0;
+  private forget = false;
+  private cleaning: Promise<void> = Promise.resolve();
+  /** Where LocalAuth keeps the login. */
+  private profile: string;
+  /** Exists while a QR code is waiting to be scanned, so there is no login worth keeping. */
+  private unscanned: string;
 
-  constructor(private dataPath: string) { super(); }
+  constructor(private dataPath: string) { super(); this.profile = path.resolve(dataPath, 'session'); this.unscanned = path.resolve(dataPath, 'awaiting-scan'); }
 
   private update(patch: Partial<Connection>) {
     this.connection = { ...this.connection, ...patch };
     this.emit('connection');
   }
 
-  async start() {
-    await this.teardown();
-    if (this.closing) return;
+  start() { return this.open(false); }
+
+  async reset() {
+    const client = this.client;
+    if (client && this.connection.account) {
+      // Also removes this Mac from the phone's linked devices. Don't wait forever if WhatsApp is unreachable.
+      await Promise.race([client.logout().catch((e) => console.error('Logout:', messageOf(e))), sleep(10_000)]);
+    }
+    await this.open(true);
+  }
+
+  private async open(forgetLogin: boolean, tries = 0) {
+    const attempt = ++this.attempt;
+    this.forget ||= forgetLogin;
     this.update({ state: 'starting', qr: null, account: null, error: null });
+    await this.cleanUp();
+    // A newer start or reset has taken over.
+    if (this.closing || attempt !== this.attempt) return;
+    // WhatsApp often fails to load again in a profile that was opened but never scanned.
+    if (this.forget || existsSync(this.unscanned)) {
+      try {
+        await rm(this.profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+      } catch (e) {
+        if (attempt === this.attempt) this.update({ state: 'error', error: `The saved login couldn't be removed: ${messageOf(e)}` });
+        return;
+      }
+      if (this.closing || attempt !== this.attempt) return;
+      this.forget = false;
+    }
 
     const client = new Client({
       authStrategy: new LocalAuth({ dataPath: this.dataPath }),
@@ -58,10 +123,11 @@ export class WhatsAppWeb extends EventEmitter implements WhatsApp {
       client.on(event as any, (...args: any[]) => { if (this.client === client) fn(...args); });
 
     on('qr', async (code: string) => {
+      writeFileSync(this.unscanned, '');
       const qr = await QRCode.toDataURL(code, { width: 560, margin: 1 });
       if (this.client === client) this.update({ state: 'qr', qr, account: null, error: null });
     });
-    on('authenticated', () => this.update({ state: 'linking', qr: null }));
+    on('authenticated', () => { rmSync(this.unscanned, { force: true }); this.update({ state: 'linking', qr: null }); });
     on('auth_failure', (e) => this.update({ state: 'error', qr: null, error: `WhatsApp refused the login: ${e}` }));
     on('ready', () => {
       this.update({ state: 'ready', qr: null, error: null, account: { name: client.info.pushname || 'WhatsApp', number: `+${client.info.wid.user}` } });
@@ -75,10 +141,30 @@ export class WhatsAppWeb extends EventEmitter implements WhatsApp {
       setTimeout(() => { if (this.client === client) void this.start(); }, 3_000);
     });
 
+    let limit: NodeJS.Timeout | undefined;
     try {
-      await client.initialize();
+      // The library itself waits forever if the page never finishes loading.
+      await Promise.race([
+        client.initialize(),
+        new Promise((_, reject) => { limit = setTimeout(() => reject(new Error('Opening timed out')), OPEN_LIMIT_MS); }),
+      ]);
     } catch (e) {
-      if (this.client === client && !this.closing) this.update({ state: 'error', qr: null, error: messageOf(e) });
+      const current = () => this.client === client && attempt === this.attempt && !this.closing;
+      const error = messageOf(e);
+      if (!current()) return;
+      if (isTimeout(error) && tries < RETRY_WAITS_MS.length) {
+        console.log('WhatsApp took too long to open. Trying again shortly.');
+        await sleep(RETRY_WAITS_MS[tries]);
+        if (current()) await this.open(false, tries + 1);
+        return;
+      }
+      this.update({
+        state: 'error', qr: null,
+        error: isTimeout(error) ? "WhatsApp took too long to open. Check this Mac's internet, wait a minute, then try again."
+          : /already running/i.test(error) ? 'An earlier WhatsApp browser is still open and could not be closed. Restart this Mac, then try again.' : error,
+      });
+    } finally {
+      clearTimeout(limit);
     }
   }
 
@@ -109,13 +195,13 @@ export class WhatsAppWeb extends EventEmitter implements WhatsApp {
     await old?.destroy().catch(() => {});
   }
 
-  async disconnect() {
-    const client = this.client;
-    if (client && this.connection.account) await client.logout().catch((e) => console.error('Logout:', messageOf(e)));
-    await this.start();
-  }
+  async close() { this.closing = true; await this.cleanUp(); }
 
-  async close() { this.closing = true; await this.teardown(); }
+  /** One at a time: a slow clean-up must never close the browser a newer attempt just opened. */
+  private cleanUp() {
+    this.cleaning = this.cleaning.then(async () => { await this.teardown(); await closeLeftoverChrome(this.profile); });
+    return this.cleaning;
+  }
 
   async online() {
     try { return (await this.client?.getState()) === 'CONNECTED'; } catch { return false; }
@@ -204,7 +290,7 @@ export class FakeWhatsApp extends EventEmitter implements WhatsApp {
   }
   goOnline() { this.set({ state: 'ready', qr: null, account: { name: 'Demo account', number: '+919999999999' } }); this.emit('ready'); }
   goOffline() { this.set({ state: 'offline' }); }
-  async disconnect() { this.set({ state: 'starting', account: null }); void this.start(); }
+  async reset() { this.set({ state: 'starting', account: null, error: null }); void this.start(); }
   async close() {}
   async online() { return this.connection.state === 'ready'; }
   async lookup(number: string) { await sleep(this.delay / 4); return number.endsWith('0') ? null : `${number.slice(1)}@c.us`; }
